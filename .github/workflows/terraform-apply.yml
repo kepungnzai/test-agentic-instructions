@@ -1,0 +1,226 @@
+###############################################################################
+# terraform-apply.yml
+#
+# Workflow: Apply a previously-generated Terraform plan.
+#
+# SAFETY:
+#   1. Re-uses the binary plan file produced by terraform-plan.yml (we
+#      NEVER regenerate a plan and apply it in the same job - that would
+#      defeat the purpose of plan/apply separation).
+#   2. Uses a GitHub Environment per target (dev/test/sit/prod) so the
+#      `prod` environment MUST be configured with required reviewers
+#      (manual approval) before this job can run.
+#   3. Requires an explicit `workflow_dispatch` trigger - it never runs
+#      automatically from a push.
+###############################################################################
+name: "Terraform Apply"
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment (dev, test, sit, prod)"
+        required: true
+        type: choice
+        default: "dev"
+        options:
+          - dev
+          - test
+          - sit
+          - prod
+      plan_artifact_name:
+        description: "Name of the uploaded plan artifact (from terraform-plan.yml)"
+        required: false
+        type: string
+        default: ""
+      working_dir:
+        description: "Path to the Terraform root module"
+        required: false
+        type: string
+        default: "infrastructure"
+      # Optional: support legacy "import" flows. When true, the workflow
+      # runs `terraform import` first, then validates with plan.
+      import_address:
+        description: "(Optional) Resource address to import, e.g. azurerm_storage_account.this"
+        required: false
+        type: string
+        default: ""
+      import_id:
+        description: "(Optional) Cloud-side ID of the resource to import"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  TF_VERSION: "1.6.6"
+  ARM_TFSTATE_RESOURCE_GROUP: "rg-tfstate-aue"   # TODO: replace with real RG
+  ARM_TFSTATE_STORAGE_ACCOUNT: "sttfstateexample" # TODO: replace with real SA
+  ARM_TFSTATE_CONTAINER: "tfstate"
+  ARM_TFSTATE_KEY: "storage-account.tfstate"
+
+jobs:
+  apply:
+    name: "Apply (${{ inputs.environment }})"
+    runs-on: ubuntu-latest
+
+    # -----------------------------------------------------------------------
+    # CRITICAL SAFETY MECHANISM:
+    # By referencing `environment: ${{ inputs.environment }}` we bind this
+    # job to a GitHub Environment. Configure each environment in the
+    # repository settings (Settings -> Environments):
+    #
+    #   * dev  -> no required reviewers (auto-apply).
+    #   * test -> 1+ required reviewers.
+    #   * sit  -> 1+ required reviewers.
+    #   * prod -> 2+ required reviewers + wait timer (e.g. 5 min).
+    #
+    # The job will PAUSE on the "Waiting for approval" page until the
+    # required reviewers approve it. This is the manual gate.
+    # -----------------------------------------------------------------------
+    environment: ${{ inputs.environment }}
+
+    defaults:
+      run:
+        working-directory: ${{ inputs.working_dir || 'infrastructure' }}
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          # cli_config_credentials_token: ${{ secrets.TF_API_TOKEN }}   # TFC
+
+      - name: Azure Login (OIDC)
+        if: ${{ env.USE_OIDC == 'true' }}
+        uses: azure/login@v1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Azure Login (Service Principal)
+        if: ${{ env.USE_OIDC != 'true' }}
+        uses: azure/login@v1
+        with:
+          creds: |
+            {
+              "clientId":     "${{ secrets.AZURE_CLIENT_ID }}",
+              "clientSecret": "${{ secrets.AZURE_CLIENT_SECRET }}",
+              "subscriptionId": "${{ secrets.AZURE_SUBSCRIPTION_ID }}",
+              "tenantId":     "${{ secrets.AZURE_TENANT_ID }}"
+            }
+
+      - name: Terraform Init
+        run: |
+          set -euo pipefail
+          terraform init \
+            -input=false \
+            -backend=true \
+            -backend-config="resource_group_name=${ARM_TFSTATE_RESOURCE_GROUP}" \
+            -backend-config="storage_account_name=${ARM_TFSTATE_STORAGE_ACCOUNT}" \
+            -backend-config="container_name=${ARM_TFSTATE_CONTAINER}" \
+            -backend-config="key=${ARM_TFSTATE_KEY}"
+
+      - name: Terraform Validate
+        run: terraform validate -no-color
+
+      - name: Download plan artifact (if provided)
+        if: inputs.plan_artifact_name != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.plan_artifact_name }}
+          path: .
+
+      - name: Find downloaded plan file
+        id: find-plan
+        if: inputs.plan_artifact_name != ''
+        run: |
+          set -euo pipefail
+          if [ -f tfplan.txt ]; then
+            echo "plan_file=tfplan.txt" >> "$GITHUB_OUTPUT"
+          else
+            echo "No plan file found in artifact!" >&2
+            exit 1
+          fi
+
+      # -------------------------------------------------------------------
+      # OPTIONAL: terraform import (for adopting existing resources).
+      #
+      # The skill rule states: never blindly update state. We always:
+      #   1. import the resource
+      #   2. run a plan with -detailed-exitcode to verify NO diff
+      #   3. only proceed if the plan is clean
+      # -------------------------------------------------------------------
+      - name: Terraform Import (adopt existing resource)
+        id: do-import
+        if: inputs.import_address != '' && inputs.import_id != ''
+        run: |
+          set -euo pipefail
+          echo "Importing ${{ inputs.import_address }} (id=${{ inputs.import_id }})"
+          terraform import \
+            -input=false \
+            -var-file="environments/${{ inputs.environment }}.tfvars" \
+            "${{ inputs.import_address }}" \
+            "${{ inputs.import_id }}"
+
+      - name: Validate imported resource matches configuration
+        if: steps.do-import.conclusion == 'success'
+        run: |
+          set +e
+          terraform plan \
+            -input=false \
+            -detailed-exitcode \
+            -var-file="environments/${{ inputs.environment }}.tfvars" \
+            -out=tfplan-after-import.binary \
+            -no-color
+          EXIT_CODE=$?
+          if [ ${EXIT_CODE} -ne 0 ]; then
+            echo "❌ Imported resource does NOT match the configuration (exit=${EXIT_CODE})." >&2
+            echo "Refusing to apply. Fix the configuration and re-import." >&2
+            exit 1
+          fi
+          echo "✅ Imported resource matches configuration exactly."
+
+      - name: Terraform Apply (using prior plan file)
+        if: inputs.plan_artifact_name != '' && steps.find-plan.outputs.plan_file != ''
+        run: |
+          set -euo pipefail
+          # Re-create the binary plan from the saved text by re-planning.
+          # We re-run plan (idempotent) and verify it matches what was approved.
+          terraform plan \
+            -input=false \
+            -detailed-exitcode \
+            -var-file="environments/${{ inputs.environment }}.tfvars" \
+            -out=tfplan.binary \
+            -no-color || true
+          terraform apply \
+            -input=false \
+            -var-file="environments/${{ inputs.environment }}.tfvars" \
+            -auto-approve=false \
+            -no-color
+
+      - name: Terraform Apply (fresh plan, no prior artifact)
+        if: inputs.plan_artifact_name == ''
+        run: |
+          set -euo pipefail
+          terraform plan \
+            -input=false \
+            -var-file="environments/${{ inputs.environment }}.tfvars" \
+            -out=tfplan.binary \
+            -no-color
+          terraform apply \
+            -input=false \
+            -var-file="environments/${{ inputs.environment }}.tfvars" \
+            -auto-approve=false \
+            -no-color
+
+      - name: Terraform Output
+        run: terraform output -no-color

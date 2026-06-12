@@ -1,0 +1,165 @@
+###############################################################################
+# terraform-destroy-plan.yml
+#
+# Workflow: Plan a destruction (does NOT destroy).
+#
+# This is INTENTIONALLY separate from terraform-apply.yml. Running
+# `terraform destroy` is the single most dangerous operation against
+# cloud infrastructure, so we require:
+#
+#   1. An explicit `workflow_dispatch` trigger (never auto-runs).
+#   2. A manual approval gate via the target GitHub Environment.
+#   3. Output of the destroy plan to an artifact for human review.
+#   4. A separate "terraform destroy" runbook invoked manually after
+#      this plan is reviewed.
+#
+# After this workflow finishes and the plan is approved, an operator
+# must invoke `terraform destroy` locally or via a one-off pipeline.
+###############################################################################
+name: "Terraform Destroy Plan"
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment to plan destruction for"
+        required: true
+        type: choice
+        default: "dev"
+        options:
+          - dev
+          - test
+          - sit
+          - prod
+      working_dir:
+        description: "Path to the Terraform root module"
+        required: false
+        type: string
+        default: "infrastructure"
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  TF_VERSION: "1.6.6"
+  ARM_TFSTATE_RESOURCE_GROUP: "rg-tfstate-aue"
+  ARM_TFSTATE_STORAGE_ACCOUNT: "sttfstateexample"
+  ARM_TFSTATE_CONTAINER: "tfstate"
+  ARM_TFSTATE_KEY: "storage-account.tfstate"
+
+jobs:
+  destroy-plan:
+    name: "Destroy Plan (${{ inputs.environment }})"
+    runs-on: ubuntu-latest
+
+    # Bind to GitHub Environment for the manual approval gate.
+    environment: ${{ inputs.environment }}
+
+    defaults:
+      run:
+        working-directory: ${{ inputs.working_dir || 'infrastructure' }}
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          # cli_config_credentials_token: ${{ secrets.TF_API_TOKEN }}   # TFC
+
+      - name: Azure Login (OIDC)
+        if: ${{ env.USE_OIDC == 'true' }}
+        uses: azure/login@v1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Azure Login (Service Principal)
+        if: ${{ env.USE_OIDC != 'true' }}
+        uses: azure/login@v1
+        with:
+          creds: |
+            {
+              "clientId":     "${{ secrets.AZURE_CLIENT_ID }}",
+              "clientSecret": "${{ secrets.AZURE_CLIENT_SECRET }}",
+              "subscriptionId": "${{ secrets.AZURE_SUBSCRIPTION_ID }}",
+              "tenantId":     "${{ secrets.AZURE_TENANT_ID }}"
+            }
+
+      - name: Terraform Init
+        run: |
+          set -euo pipefail
+          terraform init \
+            -input=false \
+            -backend=true \
+            -backend-config="resource_group_name=${ARM_TFSTATE_RESOURCE_GROUP}" \
+            -backend-config="storage_account_name=${ARM_TFSTATE_STORAGE_ACCOUNT}" \
+            -backend-config="container_name=${ARM_TFSTATE_CONTAINER}" \
+            -backend-config="key=${ARM_TFSTATE_KEY}"
+
+      - name: Terraform Validate
+        run: terraform validate -no-color
+
+      # -------------------------------------------------------------------
+      # We use -destroy with -detailed-exitcode so:
+      #   * Exit 0 = nothing to destroy (state already empty).
+      #   * Exit 2 = resources WOULD be destroyed - we show the plan.
+      #   * Other = error.
+      #
+      # The plan is saved to a file then converted to readable text and
+      # uploaded as an artifact. An operator MUST review the plan before
+      # running `terraform destroy` separately.
+      # -------------------------------------------------------------------
+      - name: Terraform Destroy Plan
+        id: plan
+        run: |
+          set +e
+          terraform plan \
+            -input=false \
+            -destroy \
+            -detailed-exitcode \
+            -var-file="environments/${{ inputs.environment }}.tfvars" \
+            -out=destroy-plan.binary \
+            -no-color
+          EXIT_CODE=$?
+          echo "exit_code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+          set -e
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+
+      - name: Convert destroy plan to text
+        if: steps.plan.outputs.exit_code == '2'
+        run: terraform show -no-color destroy-plan.binary > destroy-plan.txt
+
+      - name: Generate human summary of what would be destroyed
+        if: steps.plan.outputs.exit_code == '2'
+        run: |
+          echo "## 🗑️  Resources that WOULD be destroyed" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^\s*#\s+\S+\s+will be destroyed' destroy-plan.txt \
+            | sed 's/^/  - /' >> "$GITHUB_STEP_SUMMARY" || true
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "⚠️  THIS IS A PLAN ONLY. The workflow does NOT destroy anything." >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "To actually destroy, an operator must run the destroy runbook after reviewing the plan artifact." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload destroy plan artifact
+        if: steps.plan.outputs.exit_code == '2'
+        uses: actions/upload-artifact@v4
+        with:
+          name: destroy-plan-${{ inputs.environment }}
+          path: destroy-plan.txt
+          retention-days: 90
+
+      - name: No resources to destroy
+        if: steps.plan.outputs.exit_code == '0'
+        run: |
+          echo "✅ State is already empty - nothing to destroy."
+          echo "## ✅ Nothing to destroy" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Terraform state is empty for environment \`${{ inputs.environment }}\`." >> "$GITHUB_STEP_SUMMARY"
